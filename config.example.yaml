@@ -1,0 +1,27 @@
+# artnet2dmx example configuration.
+# Every field except `mappings` is optional.
+
+# Interface name or IPv4 address for the Art-Net socket.
+# Omit to auto-detect; --bind on the command line overrides this.
+bind: "192.168.1.50"
+
+# DMX frames per second, per output. A full 512 slot frame caps out around
+# 44 Hz, so values above that are logged as a warning and silently clamped by
+# the hardware.
+refresh_hz: 30
+
+# Milliseconds without ArtDmx before an output is considered stale.
+# 0 disables the timeout: the last frame is transmitted forever.
+frame_timeout_ms: 0
+
+# What a stale output transmits: "hold" keeps the last frame, "zero" blacks out.
+timeout_behavior: "hold"
+
+# Art-Net universe (a 15 bit net:sub-net:universe port-address, 0..32767)
+# to FT4232H port. Channel 0 is port A, 1 is B, 2 is C, 3 is D.
+# Each universe and each channel may appear only once.
+mappings:
+  - universe: 0
+    output_channel: 0
+  - universe: 1
+    output_channel: 1

@@ -1,0 +1,136 @@
+# artnet2dmx
+
+A unidirectional Art-Net to DMX512 bridge for FTDI FT4232H interfaces, built for
+Raspberry Pi 2.
+
+It listens for Art-Net on UDP 6454, maps universes onto the four FT4232H UARTs,
+and drives each output with a continuous DMX512 frame stream. Reception and
+transmission are decoupled: every output keeps emitting its latest frame at the
+configured rate whether or not packets are arriving.
+
+- Art-Net: `ArtDmx` and `ArtPoll` / `ArtPollReply`. Other opcodes are ignored.
+- DMX512: 250 kbaud, 8N2, break and mark-after-break generated through the FTDI
+  line state. The baud rate is never changed.
+- One receive thread, one transmit thread per active output, one stats thread.
+  No async runtime, no allocation in the steady state.
+
+## Building
+
+### Natively on Raspberry Pi OS
+
+```sh
+sudo apt install build-essential pkg-config
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo build --release
+```
+
+The binary lands in `target/release/artnet2dmx`.
+
+### Cross-compiling from a Linux host
+
+```sh
+sudo apt install gcc-arm-linux-gnueabihf
+rustup target add armv7-unknown-linux-gnueabihf
+cargo build --release --target armv7-unknown-linux-gnueabihf
+```
+
+The linker is already wired up in `.cargo/config.toml`, and the D2XX driver is
+vendored for ARMv7 by the `libftd2xx` crate, so no FTDI SDK install is needed.
+
+### Without hardware
+
+`--no-default-features` drops the FT4232H backend, leaving the protocol,
+configuration and output logic. This is what the test suite runs on, and it
+builds on any host:
+
+```sh
+cargo test --no-default-features
+```
+
+## Host setup (required)
+
+The Linux kernel binds FT4232H interfaces to `ftdi_sio`, which prevents the
+D2XX driver from opening them. Unbind it:
+
+```sh
+sudo rmmod ftdi_sio usbserial
+```
+
+To make that stick across reboots:
+
+```sh
+echo -e "blacklist ftdi_sio\nblacklist usbserial" | sudo tee /etc/modprobe.d/artnet2dmx.conf
+```
+
+To run without root, grant access to the raw USB device:
+
+```sh
+echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="0403", ATTR{idProduct}=="6011", MODE="0666"' \
+  | sudo tee /etc/udev/rules.d/99-ft4232h.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+## Running
+
+```sh
+# First FT4232H found, universe 0 on port A, auto-detected interface
+artnet2dmx
+
+# Explicit device, config file and interface
+artnet2dmx --output FT1ABCDE --config /etc/artnet2dmx.yaml --bind eth0
+```
+
+| Option | Description |
+| --- | --- |
+| `-o`, `--output <DEVICE>` | FT4232H serial number or zero-based index. Defaults to the first one found. |
+| `-c`, `--config <PATH>` | YAML configuration. Without one, universe 0 maps to port A. |
+| `-b`, `--bind <IFACE_OR_IP>` | Interface name or IPv4 address. Overrides `bind:` in the config. |
+| `--log-level <LEVEL>` | `error`, `warn`, `info` (default), `debug`, `trace`. |
+
+See `config.example.yaml` for the configuration reference.
+
+Statistics are logged every five seconds:
+
+```
+INFO artnet2dmx poll=2 dmx=1503 malformed=0 ignored=0 seq_err=0 tx_err=0 frames[A=150 B=150]
+```
+
+### As a service
+
+```ini
+[Unit]
+Description=Art-Net to DMX512 bridge
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/artnet2dmx --config /etc/artnet2dmx.yaml
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Timing
+
+DMX frames are generated from Linux userspace, so timing is best effort. Two
+things matter in practice, and both are handled:
+
+- The FTDI latency timer is set to 1 ms. Left at its 16 ms default, the frame
+  rate cannot reach 30 Hz.
+- Break and mark-after-break are padded to 110 us and 16 us, above the 88 us and
+  8 us minimums, to absorb scheduler jitter. At startup each output measures
+  whether `sleep` is precise enough and falls back to busy-waiting if not.
+
+A full 512 slot frame takes about 23 ms on the wire, so the practical ceiling is
+around 44 Hz. The default of 30 Hz leaves headroom for jitter.
+
+## Not in this version
+
+- `ArtSync` is parsed as an unknown opcode and ignored.
+- The device is not reopened if it is unplugged while running; write errors are
+  counted and logged, and the transmit threads keep retrying.
+- `ArtPollReply` advertises a zeroed MAC address, and its node-wide
+  `NetSwitch` / `SubSwitch` describe the first active output only. Outputs
+  mapped to a different net are still driven correctly.
+- No blackout frame is sent on shutdown; outputs simply stop.

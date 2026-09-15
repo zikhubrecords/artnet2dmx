@@ -1,0 +1,34 @@
+[package]
+name = "artnet2dmx"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Art-Net to DMX512 bridge for FTDI FT4232H interfaces"
+license = "MIT"
+repository = "https://github.com/zikhubrecords/artnet2dmx"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+env_logger = "0.11"
+if-addrs = "0.13"
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml = "0.9"
+signal-hook = "0.3"
+socket2 = { version = "0.6", features = ["all"] }
+thiserror = "2.0"
+
+# Optional: the FT4232H backend. Disabled with --no-default-features so that the
+# protocol, config and output logic can be built and tested on any host.
+libftd2xx = { version = "0.33", features = ["static"], optional = true }
+
+[features]
+default = ["ftdi"]
+ftdi = ["dep:libftd2xx"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+opt-level = 3
+strip = true
