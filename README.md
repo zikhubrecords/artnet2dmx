@@ -37,6 +37,26 @@ cargo build --release --target armv7-unknown-linux-gnueabihf
 The linker is already wired up in `.cargo/config.toml`, and the D2XX driver is
 vendored for ARMv7 by the `libftd2xx` crate, so no FTDI SDK install is needed.
 
+### Verifying the ARM build without a Pi
+
+Docker closes the build half of the gap. This cross-compiles and links the real
+binary, including the vendored ARMv7 D2XX library, and runs the test suite under
+QEMU so 32 bit assumptions are exercised on the target architecture:
+
+```sh
+docker run --rm -v "$PWD":/w -w /w -e CARGO_TARGET_DIR=/tmp/t \
+  -e CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER="qemu-arm-static -L /usr/arm-linux-gnueabihf" \
+  rust:1-bookworm bash -c '
+    apt-get update -qq && apt-get install -y -qq gcc-arm-linux-gnueabihf qemu-user-static
+    rustup target add armv7-unknown-linux-gnueabihf
+    cargo build --release --target armv7-unknown-linux-gnueabihf
+    cargo test --release --no-default-features --target armv7-unknown-linux-gnueabihf'
+```
+
+What this does **not** prove: there is no virtual FT4232H, and QEMU reproduces
+neither kernel scheduling latency nor the USB bus, so every timing figure in the
+Timing section has to be measured on real hardware.
+
 ### Without hardware
 
 `--no-default-features` drops the FT4232H backend, leaving the protocol,
