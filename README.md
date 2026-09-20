@@ -104,8 +104,42 @@ artnet2dmx --output FT1ABCDE --config /etc/artnet2dmx.yaml --bind eth0
 | --- | --- |
 | `-o`, `--output <DEVICE>` | FT4232H serial number or zero-based index. Defaults to the first one found. |
 | `-c`, `--config <PATH>` | YAML configuration. Without one, universe 0 maps to port A. |
-| `-b`, `--bind <IFACE_OR_IP>` | Interface name or IPv4 address. Overrides `bind:` in the config. |
+| `-b`, `--bind <IFACE_OR_IP>` | Interface name or IPv4 address to listen on. Defaults to `0.0.0.0`. |
+| `-a`, `--advertise <IP>` | Address advertised in ArtPollReply. Defaults to the detected local one. |
+| `-m`, `--mask <MASK>` | Host mask used to derive the ArtPollReply broadcast. Defaults to `0.0.0.255`. |
+| `-s`, `--stats-interval <SECONDS>` | Seconds between statistics lines. Defaults to `5`. |
 | `--log-level <LEVEL>` | `error`, `warn`, `info` (default), `debug`, `trace`. |
+
+### Addressing
+
+The socket binds to `0.0.0.0` and should stay there. A socket bound to one
+address only ever receives datagrams addressed to exactly that address, which
+on Linux gives:
+
+| Socket bound to | unicast to the node | broadcast to the network |
+| --- | --- | --- |
+| `0.0.0.0` | received | received |
+| the node's own address | received | **dropped** |
+| the network's broadcast address | **dropped** | received |
+
+ArtPoll is broadcast and ArtDmx is usually unicast, so any binding but
+`0.0.0.0` loses half of Art-Net. Use `--bind` only to pin the socket to one
+interface on a multi-homed machine.
+
+Because the socket no longer identifies the node, `--advertise` carries that
+job: it is the address controllers read out of ArtPollReply to decide where to
+unicast ArtDmx. `--mask` is a *host* mask, the inverse of a subnet mask
+(`0.0.0.255` for a /24, not `255.255.255.0`); it is OR-ed with the advertised
+address to derive the directed broadcast ArtPollReply is sent to, which reaches
+controllers that drop the limited `255.255.255.255` broadcast. A subnet mask
+given by mistake is refused at startup with the value you meant.
+
+`tools/artnet-probe.py` reports the address each Art-Net packet is actually
+delivered to, which is how to confirm what a given controller does:
+
+```sh
+python3 tools/artnet-probe.py
+```
 
 See `config.example.yaml` for the configuration reference.
 
@@ -154,3 +188,6 @@ around 44 Hz. The default of 30 Hz leaves headroom for jitter.
   `NetSwitch` / `SubSwitch` describe the first active output only. Outputs
   mapped to a different net are still driven correctly.
 - No blackout frame is sent on shutdown; outputs simply stop.
+- `--bind <interface>` resolves the interface's IPv4 address; if it has none
+  yet, a warning is logged and the socket falls back to `0.0.0.0` rather than
+  failing, so a service survives starting before the network is up.

@@ -4,8 +4,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::MAX_OUTPUTS;
 
-pub const REPORT_INTERVAL_SECS: u64 = 5;
-
 #[derive(Default)]
 pub struct Stats {
     artpoll: AtomicU64,

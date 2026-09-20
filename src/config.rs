@@ -1,6 +1,7 @@
 //! Configuration file parsing, defaults and validation.
 
 use std::collections::HashSet;
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -14,6 +15,12 @@ pub const MAX_OUTPUTS: usize = 4;
 pub const MAX_PORT_ADDRESS: u16 = 0x7FFF;
 
 pub const DEFAULT_REFRESH_HZ: u32 = 30;
+
+pub const DEFAULT_STATS_INTERVAL_SECS: u64 = 5;
+
+/// Host mask for a /24, the common case. OR-ing it with a local address gives
+/// that network's directed broadcast: 192.168.1.50 | 0.0.0.255 = 192.168.1.255.
+pub const DEFAULT_MASK: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 255);
 
 /// 513 slots at 250 kbaud with 11 bits per slot leaves room for ~44 frames/s.
 const MAX_ACHIEVABLE_HZ: u32 = 44;
@@ -46,11 +53,27 @@ pub struct Config {
     pub frame_timeout_ms: u64,
     #[serde(default)]
     pub timeout_behavior: TimeoutBehavior,
+    /// Address advertised in ArtPollReply. Defaults to the detected local one.
+    #[serde(default)]
+    pub advertise: Option<Ipv4Addr>,
+    /// Host mask used to derive the directed broadcast ArtPollReply is sent to.
+    #[serde(default = "default_mask")]
+    pub mask: Ipv4Addr,
+    #[serde(default = "default_stats_interval")]
+    pub stats_interval_sec: u64,
     pub mappings: Vec<Mapping>,
 }
 
 fn default_refresh_hz() -> u32 {
     DEFAULT_REFRESH_HZ
+}
+
+fn default_mask() -> Ipv4Addr {
+    DEFAULT_MASK
+}
+
+fn default_stats_interval() -> u64 {
+    DEFAULT_STATS_INTERVAL_SECS
 }
 
 impl Default for Config {
@@ -61,6 +84,9 @@ impl Default for Config {
             refresh_hz: DEFAULT_REFRESH_HZ,
             frame_timeout_ms: 0,
             timeout_behavior: TimeoutBehavior::Hold,
+            advertise: None,
+            mask: DEFAULT_MASK,
+            stats_interval_sec: DEFAULT_STATS_INTERVAL_SECS,
             mappings: vec![Mapping {
                 universe: 0,
                 output_channel: 0,
@@ -90,6 +116,12 @@ impl Config {
         if self.refresh_hz == 0 {
             return Err(Error::Config("`refresh_hz` must be greater than 0".into()));
         }
+        if self.stats_interval_sec == 0 {
+            return Err(Error::Config(
+                "`stats_interval_sec` must be greater than 0".into(),
+            ));
+        }
+        validate_host_mask(self.mask)?;
 
         let mut universes = HashSet::new();
         let mut channels = HashSet::new();
@@ -132,6 +164,33 @@ impl Config {
 
         Ok(())
     }
+}
+
+/// Rejects anything that is not a contiguous host mask.
+///
+/// `mask` is the inverse of a subnet mask: a /24 is `0.0.0.255`, not
+/// `255.255.255.0`. Entering the latter looks reasonable and silently yields a
+/// nonsense address (192.168.1.50 | 255.255.255.0 = 255.255.255.50), so the
+/// mistake is caught here instead of at the first ArtPollReply.
+pub fn validate_host_mask(mask: Ipv4Addr) -> Result<()> {
+    let bits = u32::from(mask);
+    // A contiguous run of low bits is exactly one less than a power of two.
+    if bits.checked_add(1).is_some_and(|n| n.is_power_of_two()) {
+        return Ok(());
+    }
+    let inverted = Ipv4Addr::from(!bits);
+    let hint = if u32::from(inverted).wrapping_add(1).is_power_of_two() {
+        format!(
+            " Did you mean `{}`, the host mask for that subnet?",
+            inverted
+        )
+    } else {
+        String::new()
+    };
+    Err(Error::Config(format!(
+        "`mask` must be a host mask such as 0.0.0.255, not a subnet mask; got {}.{}",
+        mask, hint
+    )))
 }
 
 #[cfg(test)]
@@ -237,6 +296,75 @@ mappings:
 
         for (name, yaml) in cases {
             assert!(parse(yaml).is_err(), "{} must be rejected", name);
+        }
+    }
+
+    /// A v0.1.0 config predates advertise, mask and stats_interval_sec. It must
+    /// keep working untouched when the binary is upgraded in the field.
+    #[test]
+    fn a_v1_config_still_parses_with_the_new_defaults() {
+        let config = parse(
+            r#"
+bind: "192.168.1.255"
+refresh_hz: 30
+frame_timeout_ms: 2000
+timeout_behavior: "hold"
+mappings:
+  - universe: 0
+    output_channel: 0
+"#,
+        )
+        .expect("a v0.1.0 config must still be valid");
+
+        assert!(config.advertise.is_none());
+        assert_eq!(config.mask, DEFAULT_MASK);
+        assert_eq!(config.stats_interval_sec, DEFAULT_STATS_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn new_v2_fields_are_parsed() {
+        let config = parse(
+            r#"
+advertise: "192.168.1.50"
+mask: "0.0.0.255"
+stats_interval_sec: 30
+mappings:
+  - universe: 0
+    output_channel: 0
+"#,
+        )
+        .expect("valid config");
+
+        assert_eq!(config.advertise, Some(Ipv4Addr::new(192, 168, 1, 50)));
+        assert_eq!(config.mask, Ipv4Addr::new(0, 0, 0, 255));
+        assert_eq!(config.stats_interval_sec, 30);
+    }
+
+    /// `mask` is the inverse of a subnet mask. Writing the subnet mask instead
+    /// looks reasonable and yields a nonsense broadcast address, so it has to
+    /// be refused loudly with the value the operator actually meant.
+    #[test]
+    fn a_subnet_mask_in_place_of_a_host_mask_is_refused_with_a_hint() {
+        let error =
+            parse("mask: \"255.255.255.0\"\nmappings:\n  - universe: 0\n    output_channel: 0\n")
+                .expect_err("a subnet mask must be rejected");
+
+        let message = error.to_string();
+        assert!(message.contains("host mask"), "got: {}", message);
+        assert!(
+            message.contains("0.0.0.255"),
+            "the hint must name the correct value; got: {}",
+            message
+        );
+    }
+
+    #[test]
+    fn non_contiguous_masks_and_a_zero_stats_interval_are_refused() {
+        for yaml in [
+            "mask: \"0.0.255.0\"\nmappings:\n  - universe: 0\n    output_channel: 0\n",
+            "stats_interval_sec: 0\nmappings:\n  - universe: 0\n    output_channel: 0\n",
+        ] {
+            assert!(parse(yaml).is_err(), "must be rejected: {}", yaml);
         }
     }
 

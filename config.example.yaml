@@ -2,8 +2,24 @@
 # Every field except `mappings` is optional.
 
 # Interface name or IPv4 address for the Art-Net socket.
-# Omit to auto-detect; --bind on the command line overrides this.
-bind: "192.168.1.50"
+# Omit this unless you need to pin the socket to one interface: the default,
+# 0.0.0.0, is the only binding that receives both the broadcast ArtPoll and
+# unicast ArtDmx. --bind on the command line overrides this.
+# bind: "192.168.1.50"
+
+# IPv4 address advertised in ArtPollReply. Controllers read it to decide where
+# to unicast ArtDmx, so it must be a real address of this machine.
+# Omit to use the detected local address; set it on a multi-homed machine.
+advertise: "192.168.1.50"
+
+# Host mask, the inverse of a subnet mask: a /24 is 0.0.0.255, NOT 255.255.255.0.
+# OR-ed with the advertised address to derive the directed broadcast that
+# ArtPollReply is sent to (192.168.1.50 | 0.0.0.255 = 192.168.1.255), which
+# reaches controllers that drop the limited 255.255.255.255 broadcast.
+mask: "0.0.0.255"
+
+# Seconds between statistics lines.
+stats_interval_sec: 5
 
 # DMX frames per second, per output. A full 512 slot frame caps out around
 # 44 Hz, so values above that are logged as a warning and silently clamped by

@@ -45,8 +45,22 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// Interface name or IPv4 address to bind the Art-Net socket to.
+    /// Defaults to 0.0.0.0, the only binding that receives both unicast and
+    /// broadcast Art-Net.
     #[arg(short, long, value_name = "INTERFACE_OR_IP")]
     bind: Option<String>,
+
+    /// IPv4 address advertised in ArtPollReply. Defaults to the detected local one.
+    #[arg(short, long, value_name = "IP")]
+    advertise: Option<Ipv4Addr>,
+
+    /// Host mask used to derive the directed broadcast ArtPollReply is sent to.
+    #[arg(short, long, value_name = "MASK")]
+    mask: Option<Ipv4Addr>,
+
+    /// Seconds between statistics lines.
+    #[arg(short, long, value_name = "SECONDS")]
+    stats_interval: Option<u64>,
 
     #[arg(long, value_enum, default_value_t = LogLevel::Info)]
     log_level: LogLevel,
@@ -97,16 +111,30 @@ fn run(cli: Cli) -> Result<()> {
         }
     };
 
-    // The CLI wins over the config file for the bind address.
-    let bind_spec = cli.bind.as_deref().or(config.bind.as_deref());
-    let (bind_ip, local_ip) = resolve_bind(bind_spec);
+    // The CLI wins over the config file for every address setting.
+    let bind_ip = resolve_bind(cli.bind.as_deref().or(config.bind.as_deref()));
+    let advertise_ip = resolve_advertise(cli.advertise.or(config.advertise));
+    // The CLI bypasses the config file's own validation, so the merged values
+    // are checked here rather than trusting whichever source they came from.
+    let mask = cli.mask.unwrap_or(config.mask);
+    config::validate_host_mask(mask)?;
+    let reply_destination = directed_broadcast(advertise_ip, mask);
+
     let socket = open_socket(bind_ip)?;
     log::info!(
-        "listening on {}:{}, advertising {}",
+        "listening on {}:{}, advertising {}, ArtPollReply to {}",
         bind_ip,
         artnet::ARTNET_PORT,
-        local_ip
+        advertise_ip,
+        reply_destination
     );
+    let stats_interval_sec = cli.stats_interval.unwrap_or(config.stats_interval_sec);
+    if stats_interval_sec == 0 {
+        return Err(Error::Config(
+            "`--stats-interval` must be greater than 0".into(),
+        ));
+    }
+    let stats_interval = Duration::from_secs(stats_interval_sec);
 
     let epoch = Instant::now();
     let stats = Arc::new(Stats::default());
@@ -156,7 +184,7 @@ fn run(cli: Cli) -> Result<()> {
         );
     }
 
-    let poll_reply = build_poll_reply(local_ip, &outputs);
+    let poll_reply = build_poll_reply(advertise_ip, &outputs);
     {
         let outputs = Arc::clone(&outputs);
         let stats = Arc::clone(&stats);
@@ -164,7 +192,17 @@ fn run(cli: Cli) -> Result<()> {
         workers.push(
             thread::Builder::new()
                 .name("artnet-rx".into())
-                .spawn(move || run_receiver(socket, outputs, poll_reply, stats, running, epoch))
+                .spawn(move || {
+                    run_receiver(
+                        socket,
+                        outputs,
+                        poll_reply,
+                        reply_destination,
+                        stats,
+                        running,
+                        epoch,
+                    )
+                })
                 .map_err(|e| Error::Other(format!("cannot spawn receive thread: {}", e)))?,
         );
     }
@@ -176,7 +214,7 @@ fn run(cli: Cli) -> Result<()> {
         workers.push(
             thread::Builder::new()
                 .name("stats".into())
-                .spawn(move || run_stats(active, stats, running))
+                .spawn(move || run_stats(active, stats_interval, stats, running))
                 .map_err(|e| Error::Other(format!("cannot spawn stats thread: {}", e)))?,
         );
     }
@@ -225,12 +263,13 @@ fn run_receiver(
     socket: UdpSocket,
     outputs: Arc<OutputTable>,
     poll_reply: [u8; POLL_REPLY_LEN],
+    reply_destination: Ipv4Addr,
     stats: Arc<Stats>,
     running: Arc<AtomicBool>,
     epoch: Instant,
 ) {
     let mut buf = [0u8; artnet::MAX_PACKET_LEN];
-    let broadcast = SocketAddr::from(SocketAddrV4::new(Ipv4Addr::BROADCAST, artnet::ARTNET_PORT));
+    let broadcast = SocketAddr::from(SocketAddrV4::new(reply_destination, artnet::ARTNET_PORT));
 
     while running.load(Ordering::Relaxed) {
         let len = match socket.recv_from(&mut buf) {
@@ -277,8 +316,7 @@ fn run_receiver(
     }
 }
 
-fn run_stats(active: Vec<u8>, stats: Arc<Stats>, running: Arc<AtomicBool>) {
-    let interval = Duration::from_secs(stats::REPORT_INTERVAL_SECS);
+fn run_stats(active: Vec<u8>, interval: Duration, stats: Arc<Stats>, running: Arc<AtomicBool>) {
     let mut next = Instant::now() + interval;
     while running.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));
@@ -326,56 +364,88 @@ fn open_socket(bind_ip: Ipv4Addr) -> Result<UdpSocket> {
     Ok(socket.into())
 }
 
-/// Returns the address to bind to and the address to advertise in ArtPollReply.
-fn resolve_bind(spec: Option<&str>) -> (Ipv4Addr, Ipv4Addr) {
-    let local_addresses = local_ipv4_addresses();
+/// Returns the address to bind the Art-Net socket to.
+///
+/// The default is 0.0.0.0 on purpose. A socket bound to one address only ever
+/// receives datagrams addressed to exactly that address, so binding to this
+/// machine's own address drops the broadcast ArtPoll, and binding to the
+/// network's broadcast address drops unicast ArtDmx. Only 0.0.0.0 receives
+/// both. An explicit --bind is still honoured for multi-homed setups that need
+/// to pin the socket to one interface.
+fn resolve_bind(spec: Option<&str>) -> Ipv4Addr {
+    let Some(spec) = spec else {
+        return Ipv4Addr::UNSPECIFIED;
+    };
 
-    if let Some(spec) = spec {
-        if let Ok(ip) = spec.parse::<Ipv4Addr>() {
-            return (ip, ip);
-        }
-        match if_addrs::get_if_addrs()
-            .ok()
-            .and_then(|interfaces| {
-                interfaces
-                    .into_iter()
-                    .find(|i| i.name == spec && matches!(i.ip(), std::net::IpAddr::V4(_)))
-            })
-            .map(|i| i.ip())
-        {
-            Some(std::net::IpAddr::V4(ip)) => return (ip, ip),
-            _ => log::warn!(
-                "`{}` is neither an IPv4 address nor an interface with one; falling back to {}",
-                spec,
-                Ipv4Addr::UNSPECIFIED
-            ),
-        }
+    if let Ok(ip) = spec.parse::<Ipv4Addr>() {
+        return ip;
     }
+    if let Some(ip) = interface_address(spec) {
+        return ip;
+    }
+    log::warn!(
+        "`{}` is neither an IPv4 address nor an interface with one; binding to {}",
+        spec,
+        Ipv4Addr::UNSPECIFIED
+    );
+    Ipv4Addr::UNSPECIFIED
+}
 
-    // Auto-detection: only unambiguous when exactly one candidate exists.
-    match local_addresses.as_slice() {
+/// Returns the address to advertise in ArtPollReply.
+///
+/// Controllers read this to decide where to unicast ArtDmx, so it must be a
+/// real address of this machine even though the socket binds to 0.0.0.0.
+fn resolve_advertise(configured: Option<Ipv4Addr>) -> Ipv4Addr {
+    if let Some(ip) = configured {
+        return ip;
+    }
+    match local_ipv4_addresses().as_slice() {
         [only] => {
             log::info!("auto-detected local address {}", only);
-            (*only, *only)
+            *only
         }
         [] => {
             log::warn!(
-                "no non-loopback IPv4 address found; binding to {}",
+                "no non-loopback IPv4 address found; advertising {}. Set `advertise` \
+                 if controllers need to reach this node.",
                 Ipv4Addr::UNSPECIFIED
             );
-            (Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED)
+            Ipv4Addr::UNSPECIFIED
         }
         many => {
             log::warn!(
-                "{} candidate addresses ({:?}); binding to {} and advertising {}",
+                "{} candidate addresses ({:?}); advertising {}. Set `advertise` to choose.",
                 many.len(),
                 many,
-                Ipv4Addr::UNSPECIFIED,
                 many[0]
             );
-            (Ipv4Addr::UNSPECIFIED, many[0])
+            many[0]
         }
     }
+}
+
+/// Derives the directed broadcast address ArtPollReply is sent to.
+///
+/// The limited broadcast 255.255.255.255 is never forwarded and is dropped by
+/// plenty of switches and stacks, so the network's own broadcast address is
+/// preferred: 192.168.1.50 | 0.0.0.255 = 192.168.1.255. Without a usable local
+/// address there is nothing to derive it from, so the limited broadcast stands
+/// as the fallback.
+fn directed_broadcast(advertise: Ipv4Addr, mask: Ipv4Addr) -> Ipv4Addr {
+    if advertise.is_unspecified() {
+        return Ipv4Addr::BROADCAST;
+    }
+    Ipv4Addr::from(u32::from(advertise) | u32::from(mask))
+}
+
+fn interface_address(name: &str) -> Option<Ipv4Addr> {
+    if_addrs::get_if_addrs()
+        .ok()?
+        .into_iter()
+        .find_map(|i| match i.ip() {
+            std::net::IpAddr::V4(ip) if i.name == name => Some(ip),
+            _ => None,
+        })
 }
 
 fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
@@ -416,4 +486,64 @@ fn open_backends(
     Err(Error::Other(
         "this binary was built without the `ftdi` feature and cannot drive hardware".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Controllers must receive ArtPollReply on the network's own broadcast
+    /// address: 255.255.255.255 is not forwarded and is widely filtered.
+    #[test]
+    fn reply_goes_to_the_networks_own_broadcast_address() {
+        let mask = Ipv4Addr::new(0, 0, 0, 255);
+        assert_eq!(
+            directed_broadcast(Ipv4Addr::new(192, 168, 1, 50), mask),
+            Ipv4Addr::new(192, 168, 1, 255)
+        );
+        assert_eq!(
+            directed_broadcast(Ipv4Addr::new(10, 0, 3, 7), mask),
+            Ipv4Addr::new(10, 0, 3, 255)
+        );
+        // A /16 host mask widens the broadcast accordingly.
+        assert_eq!(
+            directed_broadcast(Ipv4Addr::new(172, 17, 0, 2), Ipv4Addr::new(0, 0, 255, 255)),
+            Ipv4Addr::new(172, 17, 255, 255)
+        );
+    }
+
+    /// With no local address there is nothing to derive a directed broadcast
+    /// from, so the limited broadcast must stand in rather than 0.0.0.255.
+    #[test]
+    fn reply_falls_back_to_the_limited_broadcast_without_a_local_address() {
+        assert_eq!(
+            directed_broadcast(Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(0, 0, 0, 255)),
+            Ipv4Addr::BROADCAST
+        );
+    }
+
+    /// Binding anywhere but 0.0.0.0 silently drops half of Art-Net: the node's
+    /// own address misses the broadcast ArtPoll, a broadcast address misses
+    /// unicast ArtDmx. The default must stay 0.0.0.0.
+    #[test]
+    fn binding_defaults_to_every_address() {
+        assert_eq!(resolve_bind(None), Ipv4Addr::UNSPECIFIED);
+        assert_eq!(
+            resolve_bind(Some("not-an-interface-or-address")),
+            Ipv4Addr::UNSPECIFIED
+        );
+        assert_eq!(
+            resolve_bind(Some("192.168.1.50")),
+            Ipv4Addr::new(192, 168, 1, 50),
+            "an explicit address is still honoured"
+        );
+    }
+
+    /// An explicitly configured advertisement must win over detection, which is
+    /// the whole point of the setting on a multi-homed machine.
+    #[test]
+    fn configured_advertisement_wins_over_detection() {
+        let chosen = Ipv4Addr::new(192, 168, 1, 50);
+        assert_eq!(resolve_advertise(Some(chosen)), chosen);
+    }
 }
