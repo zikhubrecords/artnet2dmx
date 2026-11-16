@@ -182,8 +182,11 @@ around 44 Hz. The default of 30 Hz leaves headroom for jitter.
 ## Not in this version
 
 - `ArtSync` is parsed as an unknown opcode and ignored.
-- The device is not reopened if it is unplugged while running; write errors are
-  counted and logged, and the transmit threads keep retrying.
+- The device is not reopened in place if it is unplugged while running. After
+  about one second of consecutive write errors on an output (30 frames), the
+  process exits with an error so that the service manager restarts it and the
+  device is opened again; run it under systemd with `Restart=on-failure` (or
+  `always`). The first error of a streak is logged as a warning.
 - `ArtPollReply` advertises a zeroed MAC address, and its node-wide
   `NetSwitch` / `SubSwitch` describe the first active output only. Outputs
   mapped to a different net are still driven correctly.

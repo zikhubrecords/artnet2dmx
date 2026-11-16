@@ -139,6 +139,7 @@ fn run(cli: Cli) -> Result<()> {
     let epoch = Instant::now();
     let stats = Arc::new(Stats::default());
     let running = Arc::new(AtomicBool::new(true));
+    let failed = Arc::new(AtomicBool::new(false));
 
     // One shared state per mapped output, in config order.
     let outputs = Arc::new(OutputTable::from_mappings(&config.mappings));
@@ -174,11 +175,12 @@ fn run(cli: Cli) -> Result<()> {
         let state = Arc::clone(&output.state);
         let stats = Arc::clone(&stats);
         let running = Arc::clone(&running);
+        let failed = Arc::clone(&failed);
         workers.push(
             thread::Builder::new()
                 .name(format!("dmx-{}", (b'A' + channel) as char))
                 .spawn(move || {
-                    dmx::run_output(state, backend, output_config, stats, running, epoch)
+                    dmx::run_output(state, backend, output_config, stats, running, failed, epoch)
                 })
                 .map_err(|e| Error::Other(format!("cannot spawn DMX thread: {}", e)))?,
         );
@@ -237,6 +239,12 @@ fn run(cli: Cli) -> Result<()> {
 
     for worker in workers {
         let _ = worker.join();
+    }
+    // A non-zero exit is what makes systemd (Restart=on-failure) start us again.
+    if failed.load(Ordering::Relaxed) {
+        return Err(Error::Backend(
+            "DMX device lost, exiting for the service manager to restart".into(),
+        ));
     }
     log::info!("stopped");
     Ok(())
