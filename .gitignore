@@ -1,4 +1,4 @@
 /target
 __pycache__/
-esp8266/.pio/
-
+.pio/
+/rf-bridge/target/
