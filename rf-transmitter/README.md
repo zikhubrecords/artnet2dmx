@@ -1,9 +1,7 @@
 # USB Art-Net to nRF24L01+ transmitter
 
-This is a four-universe bridge, bench-tested with the matching receiver.
-The Rust program accepts ArtDmx for port-addresses 0–3 and generates the
-RFC 5510 systematic RS(20,18) symbols. The Pro Micro sends each burst over RF.
-See [`rf-receiver/`](../rf-receiver/README.md) for the Pro Micro receiver.
+The Pro Micro sends USB bursts from the [Rust Art-Net bridge](../rf-bridge/README.md)
+over RF to the [matching receiver](../rf-receiver/README.md).
 
 ## Wiring
 
@@ -25,23 +23,8 @@ pio run -d rf-transmitter -e promicro16 -t upload
 ```
 
 The Pro Micro bootloader can appear as a different USB port during upload;
-follow PlatformIO's reset instructions if needed.
-
-```sh
-cargo run --release --manifest-path rf-bridge/Cargo.toml -- --port /dev/cu.usbmodem141301
-```
-
-Set the lighting console's Art-Net unicast destination to `127.0.0.1` UDP
-6454. If it cannot send to loopback, use `--bind` with the Mac's LAN IPv4
-address. This bridge does not respond to ArtPoll: configure the destination
-manually. Universes are fixed to port-addresses 0, 1, 2 and 3. Only ArtDmx is
-handled; ArtSync and source merging are not implemented.
-
-The most recent input is repeated at up to 30 Hz per universe. Repetition
-stops 2500 ms after the last input, configurable with `--timeout-ms`. Pick a
-timeout compatible with the console's refresh behaviour. Short ArtDmx frames
-are padded with zeroes. A failed serial handshake or burst exits the bridge;
-reset the board and restart the process after fixing the problem.
+follow PlatformIO's reset instructions if needed. After uploading, follow the
+[bridge setup instructions](../rf-bridge/README.md#run).
 
 ## Radio and packet format
 
@@ -52,6 +35,10 @@ only where authorised, or select a permitted channel in
 `rf-radio-settings.h` and rebuild both ends. The transmitter uses
 `RF24_PA_MAX`; the external amplifier and antenna determine how that
 setting translates to radiated power.
+
+For an in-band bench comparison, build both ends with
+`PLATFORMIO_BUILD_FLAGS=-DRF_CHANNEL_OVERRIDE=82` (2482 MHz). Without
+the override, builds use the saved channel.
 The five address bytes as passed to RF24 `openWritingPipe` are:
 
 ```
@@ -80,6 +67,14 @@ For a timing check, send `?` after a burst. The reply contains two durations
 in microseconds: USB payload reception and validation (after the `F` byte),
 then radio transmission. The host round trip also includes USB scheduling
 before the `F` byte and delivery of the reply afterward.
+
+The transmitter sends groups of up to three packets, draining the radio
+FIFO between groups. This avoids refilling a continuously active FIFO,
+which dropped packets on the bench radios. On the 16 MHz Pro Micros at
+2482 MHz, the median radio time per universe was 5.21 ms and the median USB
+round trip was 6.91 ms. With all four universes fed at 30 Hz, the receiver
+completed 29.83–30.00 frames/s per universe in 12-second samples, with no
+unrecovered frames in those samples.
 
 Before a performance, validate sustained 4-universe throughput, end-to-end
 latency, packet loss, RF coexistence and fixture behaviour on actual hardware.

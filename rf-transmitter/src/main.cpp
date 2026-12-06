@@ -6,6 +6,8 @@
 
 // Pro Micro: D9 CE, D10 CSN, D16 MOSI, D14 MISO, D15 SCK.
 constexpr uint8_t CE_PIN = 9;
+constexpr uint8_t PACKETS_PER_BURST = 20;
+constexpr uint8_t TX_FIFO_DEPTH = 3;
 RF24 radio(CE_PIN, 10);
 static const uint8_t addresses[4][5] = {
     {0x35, 0xD3, 0x79, 0xA6, 0x4B},
@@ -13,7 +15,7 @@ static const uint8_t addresses[4][5] = {
     {0x9C, 0xD3, 0x79, 0xA6, 0x4B},
     {0xC7, 0xD3, 0x79, 0xA6, 0x4B},
 };
-static uint8_t burst[20][32];
+static uint8_t burst[PACKETS_PER_BURST][32];
 static bool ready = false;
 static uint32_t lastUsbUs = 0;
 static uint32_t lastRadioUs = 0;
@@ -37,10 +39,13 @@ static int readUsb(uint8_t* bytes, uint16_t size) {
 static bool sendBurst(uint8_t universe) {
     radio.openWritingPipe(addresses[universe]);
     const uint32_t started = micros();
-    for (const auto& packet : burst) {
-        // Let the FIFO drain between packets. Chained FIFO transmissions
-        // caused repeatable losses with the radios used in the bench test.
-        radio.startFastWrite(packet, sizeof(packet), false);
+    for (uint8_t first = 0; first < PACKETS_PER_BURST; first += TX_FIFO_DEPTH) {
+        const uint8_t end = min(first + TX_FIFO_DEPTH, PACKETS_PER_BURST);
+        for (uint8_t index = first; index < end; ++index) {
+            radio.startFastWrite(burst[index], sizeof(burst[index]), false);
+        }
+        // Drain each group before refilling. Keeping the FIFO continuously
+        // full caused repeatable losses on the bench radios.
         while (!radio.isFifo(true, true)) {
             if (micros() - started >= 12000) {
                 digitalWrite(CE_PIN, LOW);
@@ -100,7 +105,7 @@ void loop() {
     }
     uint8_t universe = burst[0][0];
     bool valid = universe < 4;
-    for (uint8_t i = 0; i < 20; ++i)
+    for (uint8_t i = 0; i < PACKETS_PER_BURST; ++i)
         valid = valid && burst[i][0] == universe &&
                 burst[i][1] == burst[0][1] && burst[i][2] == i;
     if (!valid) {

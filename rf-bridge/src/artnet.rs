@@ -5,6 +5,7 @@
 //! treating it as an error.
 
 use std::net::Ipv4Addr;
+use std::ops::RangeInclusive;
 
 pub const ARTNET_ID: &[u8; 8] = b"Art-Net\0";
 pub const ARTNET_PORT: u16 = 6454;
@@ -27,7 +28,9 @@ const ARTDMX_HEADER_LEN: usize = 18;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Packet<'a> {
-    Poll,
+    Poll {
+        target: Option<RangeInclusive<u16>>,
+    },
     Dmx {
         /// 15 bit net:sub-net:universe value.
         port_address: u16,
@@ -57,7 +60,14 @@ pub fn parse(buf: &[u8]) -> Option<Packet<'_>> {
             if buf.len() < ARTPOLL_MIN_LEN || protocol < PROTOCOL_VERSION {
                 return None;
             }
-            Some(Packet::Poll)
+            let target = (buf[12] & 0x20 != 0).then(|| {
+                // Legacy short polls omit these fields; omitted bytes are zero.
+                let byte = |index| buf.get(index).copied().unwrap_or_default();
+                let top = u16::from_be_bytes([byte(14), byte(15)]) & 0x7fff;
+                let bottom = u16::from_be_bytes([byte(16), byte(17)]) & 0x7fff;
+                bottom..=top
+            });
+            Some(Packet::Poll { target })
         }
         OP_DMX => {
             if buf.len() < ARTDMX_HEADER_LEN || protocol < PROTOCOL_VERSION {
@@ -103,8 +113,10 @@ pub struct NodeIdentity<'a> {
     pub short_name: &'a str,
     pub long_name: &'a str,
     pub node_report: &'a str,
-    /// Port-address of each active output, indexed by FT4232H channel.
+    /// Port-address of each configured output.
     pub port_addresses: [Option<u16>; 4],
+    /// Whether the local transmitter recently sent data for each output.
+    pub transmitting: [bool; 4],
 }
 
 /// Encodes an ArtPollReply into a caller-owned buffer.
@@ -138,8 +150,7 @@ pub fn build_poll_reply(out: &mut [u8; POLL_REPLY_LEN], id: &NodeIdentity<'_>) {
     out[21] = 0xFF; // Oem: unregistered
     out[22] = 0; // UbeaVersion
 
-    // Indicators normal (0b11 << 6) + addresses set from config file (0b01 << 4).
-    out[23] = 0xD0; // Status1
+    out[23] = 0xC0; // Status1: normal indicators, fixed port mapping.
 
     out[24] = 0x00; // EstaManLo
     out[25] = 0x00; // EstaManHi
@@ -155,8 +166,9 @@ pub fn build_poll_reply(out: &mut [u8; POLL_REPLY_LEN], id: &NodeIdentity<'_>) {
     for (i, addr) in id.port_addresses.iter().enumerate() {
         if let Some(addr) = addr {
             out[174 + i] = 0x80; // PortTypes: output, DMX512
-            out[182 + i] = 0x80; // GoodOutput: data is being transmitted
+            out[182 + i] = if id.transmitting[i] { 0x80 } else { 0 }; // GoodOutputA
             out[190 + i] = (addr & 0x0F) as u8; // SwOut
+            out[213 + i] = 0xC0; // GoodOutputB: RDM disabled, continuous output.
         }
     }
     // GoodInput[178..182] and SwIn[186..190] stay zero: this node has no inputs.
@@ -282,7 +294,26 @@ mod tests {
 
     #[test]
     fn artpoll_is_recognised() {
-        assert_eq!(parse(&artpoll()), Some(Packet::Poll));
+        assert_eq!(parse(&artpoll()), Some(Packet::Poll { target: None }));
+    }
+
+    #[test]
+    fn targeted_artpoll_reads_the_inclusive_range_and_zero_fills_missing_fields() {
+        let mut packet = artpoll();
+        packet[12] = 0x20;
+        assert_eq!(
+            parse(&packet),
+            Some(Packet::Poll {
+                target: Some(0..=0)
+            })
+        );
+        packet.extend_from_slice(&[0x01, 0x02, 0x00, 0xfe]);
+        assert_eq!(
+            parse(&packet),
+            Some(Packet::Poll {
+                target: Some(0xfe..=0x102)
+            })
+        );
     }
 
     /// Unknown opcodes are normal traffic on an Art-Net network (ArtSync,
@@ -317,6 +348,7 @@ mod tests {
             long_name: "artnet2dmx 0.1.0",
             node_report: "#0001 [0000] ready",
             port_addresses: [Some(0), Some(0x105), None, None],
+            transmitting: [true, false, false, false],
         }
     }
 
@@ -332,7 +364,7 @@ mod tests {
         assert_eq!(&reply[10..14], &[192, 168, 1, 50]);
         assert_eq!(u16::from_le_bytes([reply[14], reply[15]]), ARTNET_PORT);
         assert_eq!(&reply[26..36], b"artnet2dmx");
-        assert_eq!(reply[173], 2, "two outputs are active");
+        assert_eq!(reply[173], 2, "two outputs are configured");
         assert_eq!(&reply[201..207], &[1, 2, 3, 4, 5, 6], "MAC");
         assert_eq!(&reply[207..211], &[192, 168, 1, 50], "BindIp");
     }
@@ -345,7 +377,8 @@ mod tests {
         build_poll_reply(&mut reply, &identity());
 
         assert_eq!(&reply[174..178], &[0x80, 0x80, 0x00, 0x00], "PortTypes");
-        assert_eq!(&reply[182..186], &[0x80, 0x80, 0x00, 0x00], "GoodOutput");
+        assert_eq!(&reply[182..186], &[0x80, 0, 0, 0], "GoodOutputA");
+        assert_eq!(&reply[213..217], &[0xc0, 0xc0, 0, 0], "GoodOutputB");
         assert_eq!(&reply[178..182], &[0, 0, 0, 0], "GoodInput: no inputs");
         // SwOut carries the low nibble of each port-address.
         assert_eq!(&reply[190..194], &[0x00, 0x05, 0x00, 0x00], "SwOut");
