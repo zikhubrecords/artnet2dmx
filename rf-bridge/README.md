@@ -26,8 +26,11 @@ advertises four outputs at port-addresses 0, 1, 2 and 3. Output activity
 reflects successful local RF sends; it does not confirm receiver delivery.
 ArtSync and source merging are not implemented.
 
-If the console already owns UDP 6454 on all local addresses, run it on a
-separate machine.
+When QLC+ runs on the same Mac, keep the bridge on its default
+`--bind 127.0.0.1` and configure QLC+ to send unicast to `127.0.0.1`.
+The bridge shares UDP 6454 with QLC+'s wildcard listener on macOS, so
+either program can start first. Use `--bind 0.0.0.0` for LAN discovery
+when no other local Art-Net application owns UDP 6454.
 
 The most recent input is repeated at up to 30 Hz per universe. Repetition
 stops 2500 ms after the last input, configurable with `--timeout-ms`. Pick a

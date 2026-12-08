@@ -191,6 +191,22 @@ fn reply_to_poll(
     Ok(())
 }
 
+fn bind_artnet(address: SocketAddrV4) -> io::Result<UdpSocket> {
+    #[cfg(target_os = "macos")]
+    if !address.ip().is_unspecified() {
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        // QLC+ listens on a wildcard socket. Share the port on a specific
+        // local IP so the kernel delivers matching unicast to this bridge.
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_reuse_address(true)?;
+        socket.bind(&address.into())?;
+        return Ok(socket.into());
+    }
+
+    UdpSocket::bind(address)
+}
+
 fn main() {
     let args = Args::parse();
     env_logger::Builder::new()
@@ -209,7 +225,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     let timeout = Duration::from_millis(args.timeout_ms);
     let address = SocketAddrV4::new(args.bind, artnet::ARTNET_PORT);
-    let socket = UdpSocket::bind(address)
+    let socket = bind_artnet(address)
         .map_err(|error| io::Error::other(format!("cannot listen on {address}: {error}")))?;
     log::info!("listening on {}, ArtDmx and ArtPoll", address);
     log::debug!("opening USB transmitter {}", args.port);
@@ -430,6 +446,32 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn loopback_artnet_receives_unicast_alongside_a_dual_stack_wildcard_listener() {
+        use socket2::{Domain, Protocol, Socket, Type};
+        use std::net::{Ipv6Addr, SocketAddrV6};
+
+        let console = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        console.set_only_v6(false).unwrap();
+        console.set_reuse_address(true).unwrap();
+        console
+            .bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0).into())
+            .unwrap();
+        let console = UdpSocket::from(console);
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, console.local_addr().unwrap().port());
+        let bridge = bind_artnet(address).unwrap();
+        bridge
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+
+        let destination = SocketAddrV6::new(address.ip().to_ipv6_mapped(), address.port(), 0, 0);
+        console.send_to(artnet::ARTNET_ID, destination).unwrap();
+        let mut bytes = [0; 8];
+        let (len, _) = bridge.recv_from(&mut bytes).unwrap();
+        assert_eq!(&bytes[..len], artnet::ARTNET_ID);
+    }
 
     #[test]
     fn refresh_cadence_keeps_its_phase_through_small_delays_and_resets_after_stalls() {
