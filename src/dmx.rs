@@ -19,6 +19,34 @@ pub const FRAME_LEN: usize = DMX_SLOTS + 1;
 pub const BREAK_US: u64 = 110;
 pub const MAB_US: u64 = 16;
 
+/// Consecutive failed frames after which an output gives up, about one second
+/// at 30 Hz. A device that was unplugged and came back keeps returning errors on
+/// its old handle, so the only way back is to exit and let the service manager
+/// restart the process, which reopens the device.
+pub const MAX_CONSECUTIVE_WRITE_ERRORS: u32 = 30;
+
+/// Counts consecutive failed frames on one output.
+pub struct WriteErrorGuard {
+    consecutive: u32,
+    limit: u32,
+}
+
+impl WriteErrorGuard {
+    pub fn new(limit: u32) -> Self {
+        Self { consecutive: 0, limit }
+    }
+
+    /// Records one frame; returns true once `limit` frames in a row have failed.
+    pub fn record(&mut self, ok: bool) -> bool {
+        self.consecutive = if ok { 0 } else { self.consecutive + 1 };
+        self.consecutive >= self.limit
+    }
+
+    pub fn consecutive(&self) -> u32 {
+        self.consecutive
+    }
+}
+
 /// Hardware access, kept behind a trait so protocol logic never sees FTDI.
 pub trait DmxBackend: Send {
     fn set_break(&mut self, on: bool) -> Result<()>;
@@ -105,12 +133,16 @@ pub struct OutputConfig {
 }
 
 /// Transmit loop for one output. Runs until `running` goes false.
+///
+/// If the device keeps failing, the output sets `failed`, clears `running` so the
+/// whole process shuts down, and returns: see [`MAX_CONSECUTIVE_WRITE_ERRORS`].
 pub fn run_output(
     state: Arc<OutputState>,
     mut backend: Box<dyn DmxBackend>,
     config: OutputConfig,
     stats: Arc<Stats>,
     running: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
     epoch: Instant,
 ) {
     let port = (b'A' + config.channel) as char;
@@ -124,6 +156,7 @@ pub fn run_output(
 
     let mut frame = [0u8; FRAME_LEN];
     let timeout_us = config.timeout.map(|t| t.as_micros() as u64);
+    let mut guard = WriteErrorGuard::new(MAX_CONSECUTIVE_WRITE_ERRORS);
 
     while running.load(Ordering::Relaxed) {
         let cycle_start = Instant::now();
@@ -140,12 +173,27 @@ pub fn run_output(
             frame.fill(0);
         }
 
-        match transmit(backend.as_mut(), &frame, fine_sleep) {
+        let result = transmit(backend.as_mut(), &frame, fine_sleep);
+        match &result {
             Ok(()) => stats.note_frame(config.channel),
             Err(e) => {
                 stats.note_write_error();
-                log::debug!("port {}: {}", port, e);
+                if guard.consecutive() == 0 {
+                    log::warn!("port {}: {}", port, e);
+                } else {
+                    log::debug!("port {}: {}", port, e);
+                }
             }
+        }
+        if guard.record(result.is_ok()) {
+            log::error!(
+                "port {}: {} frames in a row failed, the device is gone; exiting so it can be reopened",
+                port,
+                guard.consecutive()
+            );
+            failed.store(true, Ordering::Relaxed);
+            running.store(false, Ordering::Relaxed);
+            break;
         }
 
         // Pace the frame from the start of the cycle so transmit time is
@@ -374,6 +422,28 @@ mod tests {
             should_blank(false, 0, 0, timeout, TimeoutBehavior::Zero),
             "an output that never received data starts blanked, not stuck"
         );
+    }
+
+    /// A device that was unplugged keeps failing on its old handle: the output
+    /// must give up after a sustained run of failures so the process can be
+    /// restarted and reopen it, but an isolated glitch must never take the
+    /// whole bridge down in the middle of a show.
+    #[test]
+    fn only_a_sustained_run_of_write_errors_gives_up() {
+        let mut guard = WriteErrorGuard::new(3);
+        assert!(!guard.record(false));
+        assert!(!guard.record(false));
+        assert!(!guard.record(true), "a good frame resets the count");
+        assert!(!guard.record(false));
+        assert!(!guard.record(false));
+        assert!(guard.record(false), "the third failure in a row gives up");
+    }
+
+    /// The real limit stays near one second of frames: short enough that the
+    /// stage is not left dark for long, long enough to ride out a USB hiccup.
+    #[test]
+    fn the_give_up_limit_is_about_one_second_at_30_hz() {
+        assert!((20..=60).contains(&MAX_CONSECUTIVE_WRITE_ERRORS));
     }
 
     /// A universe must reach the port the operator patched it to, and traffic
