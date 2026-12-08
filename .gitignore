@@ -1,2 +1,4 @@
 /target
 __pycache__/
+esp8266/.pio/
+
