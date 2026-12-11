@@ -42,7 +42,7 @@ The RF receiver continues to send its last complete DMX frame.
 5. Press **Ctrl+C** to stop the demo.
 
 The demo sends universes 0 and 1 to the Pi. The Pi forwards them to wired ports A and B and to RF outputs 0 and 1.
-The demo alternates 10 seconds of RGB color changes with 10 seconds of white pulses at 240 BPM.
+The demo alternates 10 seconds of RGB color changes with 10 seconds of white pulses at 225 BPM.
 The demo does not send a blackout when it stops. See the [demo instructions](demo-rf/README.md) for range and timing tests.
 
 ## Check the service
