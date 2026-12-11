@@ -3,6 +3,7 @@ mod artnet;
 mod stats;
 
 use clap::{Parser, ValueEnum};
+use rf_protocol::{Encoder, OUTPUT_COUNT, PACKETS, PACKET_SIZE};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::Ordering::Relaxed;
@@ -13,12 +14,9 @@ use std::time::{Duration, Instant};
 use crate::artnet::{NodeIdentity, Packet, POLL_REPLY_LEN};
 use crate::stats::Stats;
 
-const UNIVERSES: usize = 4;
+const UNIVERSES: usize = OUTPUT_COUNT;
 const PORT_ADDRESSES: [Option<u16>; UNIVERSES] = [Some(0), Some(1), Some(2), Some(3)];
 const FRAME_PERIOD: Duration = Duration::from_nanos(33_333_334);
-const DATA: usize = 18;
-const SYMBOL: usize = 29;
-const PACKETS: usize = 20;
 
 fn next_deadline(deadline: Instant, started: Instant) -> Instant {
     // Keep the cadence through normal wake-up jitter. After a stall or an
@@ -87,70 +85,6 @@ impl Default for Universe {
             sent: None,
         }
     }
-}
-
-// RFC 5510 section 8: GF(256), polynomial x^8+x^4+x^3+x^2+1.
-fn mul(mut a: u8, mut b: u8) -> u8 {
-    let mut result = 0;
-    for _ in 0..8 {
-        if b & 1 != 0 {
-            result ^= a;
-        }
-        a = (a << 1) ^ if a & 0x80 != 0 { 0x1d } else { 0 };
-        b >>= 1;
-    }
-    result
-}
-
-fn pow(mut a: u8, mut n: u16) -> u8 {
-    let mut r = 1;
-    while n != 0 {
-        if n & 1 != 0 {
-            r = mul(r, a);
-        }
-        a = mul(a, a);
-        n >>= 1;
-    }
-    r
-}
-
-// Lagrange interpolation gives columns 18 and 19 of V(18,18)^-1 V(18,20).
-fn coefficients() -> [[u8; DATA]; 2] {
-    let mut c = [[0; DATA]; 2];
-    for (r, row) in c.iter_mut().enumerate() {
-        let y = pow(2, (DATA + r) as u16);
-        for (i, coefficient) in row.iter_mut().enumerate() {
-            let x = pow(2, i as u16);
-            let (mut numerator, mut denominator) = (1, 1);
-            for j in 0..DATA {
-                if i != j {
-                    let xj = pow(2, j as u16);
-                    numerator = mul(numerator, y ^ xj);
-                    denominator = mul(denominator, x ^ xj);
-                }
-            }
-            *coefficient = mul(numerator, pow(denominator, 254));
-        }
-    }
-    c
-}
-
-fn encode(universe: u8, seq: u8, slots: &[u8; 512], c: &[[u8; DATA]; 2]) -> [[u8; 32]; PACKETS] {
-    let mut out = [[0; 32]; PACKETS];
-    for (i, packet) in out.iter_mut().enumerate() {
-        packet[..3].copy_from_slice(&[universe, seq, i as u8]);
-    }
-    for (i, &v) in slots.iter().enumerate() {
-        out[i / SYMBOL][3 + i % SYMBOL] = v;
-    }
-    for r in 0..2 {
-        for i in 0..DATA {
-            for j in 0..SYMBOL {
-                out[DATA + r][3 + j] ^= mul(c[r][i], out[i][3 + j]);
-            }
-        }
-    }
-    out
 }
 
 fn reply_to_poll(
@@ -376,7 +310,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
         })?;
 
-    let c = coefficients();
+    let encoder = Encoder::default();
     let mut next = [Instant::now(); UNIVERSES];
     let mut sequences = [0u8; UNIVERSES];
     let mut cursor = 0;
@@ -402,10 +336,10 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             next[i] = next_deadline(next[i], started);
             cursor = (i + 1) % UNIVERSES;
             let sequence = sequences[i];
-            let packets = encode(i as u8, sequence, &slots, &c);
+            let packets = encoder.encode(i as u8, sequence, &slots);
             sequences[i] = sequence.wrapping_add(1);
-            let mut command = [b'F'; 1 + PACKETS * 32];
-            for (dest, packet) in command[1..].chunks_exact_mut(32).zip(&packets) {
+            let mut command = [b'F'; 1 + PACKETS * PACKET_SIZE];
+            for (dest, packet) in command[1..].chunks_exact_mut(PACKET_SIZE).zip(&packets) {
                 dest.copy_from_slice(packet);
             }
             let result = serial
@@ -486,61 +420,5 @@ mod tests {
             next_deadline(deadline, after_stall),
             after_stall + FRAME_PERIOD
         );
-    }
-
-    #[test]
-    fn rfc_repair_vector_and_padding() {
-        let mut slots = [0; 512];
-        slots[0] = 1;
-        slots[29] = 0x80;
-        let p = encode(2, 42, &slots, &coefficients());
-        assert_eq!(&p[0][..3], &[2, 42, 0]);
-        assert_eq!(p[18][3], 0x1a);
-        assert_eq!(p[19][3], 0x58);
-        assert!(p[17][22..].iter().all(|&b| b == 0));
-    }
-
-    #[test]
-    fn recovers_every_two_packet_erasure() {
-        let c = coefficients();
-        let mut slots = [0; 512];
-        for (i, b) in slots.iter_mut().enumerate() {
-            *b = (i * 73 + 19) as u8;
-        }
-        let packets = encode(0, 7, &slots, &c);
-        for a in 0..PACKETS {
-            for b in a + 1..PACKETS {
-                let missing: Vec<_> = (0..DATA).filter(|&i| i == a || i == b).collect();
-                if missing.is_empty() {
-                    continue;
-                }
-                let rows: Vec<_> = (0..2).filter(|r| DATA + r != a && DATA + r != b).collect();
-                assert!(rows.len() >= missing.len());
-                for col in 0..SYMBOL {
-                    let mut rhs = [0u8; 2];
-                    for (n, &r) in rows.iter().take(missing.len()).enumerate() {
-                        rhs[n] = packets[DATA + r][3 + col];
-                        for (i, packet) in packets.iter().enumerate().take(DATA) {
-                            if !missing.contains(&i) {
-                                rhs[n] ^= mul(c[r][i], packet[3 + col]);
-                            }
-                        }
-                    }
-                    if missing.len() == 1 {
-                        let recovered = mul(rhs[0], pow(c[rows[0]][missing[0]], 254));
-                        assert_eq!(recovered, packets[missing[0]][3 + col]);
-                    } else {
-                        let (x, y) = (missing[0], missing[1]);
-                        let (aa, bb) = (c[rows[0]][x], c[rows[0]][y]);
-                        let (cc, dd) = (c[rows[1]][x], c[rows[1]][y]);
-                        let inverse = pow(mul(aa, dd) ^ mul(bb, cc), 254);
-                        let rx = mul(mul(rhs[0], dd) ^ mul(bb, rhs[1]), inverse);
-                        let ry = mul(mul(aa, rhs[1]) ^ mul(rhs[0], cc), inverse);
-                        assert_eq!(rx, packets[x][3 + col], "lost {a}, {b}");
-                        assert_eq!(ry, packets[y][3 + col], "lost {a}, {b}");
-                    }
-                }
-            }
-        }
     }
 }

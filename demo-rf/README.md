@@ -7,12 +7,21 @@ run this from the repository root:
 cargo run --release --manifest-path demo-rf/Cargo.toml
 ```
 
+For a Raspberry Pi running [`artnet2dmx` with RF enabled](../README.md#raspberry-pi-rf-output),
+pass its LAN IPv4 address to send Art-Net directly to it:
+
+```sh
+cargo run --release --manifest-path demo-rf/Cargo.toml -- 192.168.1.79
+```
+
+Replace the example address with the Pi's current address.
+
 Set one receiver to Art-Net port-address **0**, the other to **1**, and set
 both PAR fixtures to DMX start address **1** in 8-channel mode. If QLC+ is
 open, disable its output on these universes so it doesn't mix with the demo.
 
-The demo sends 512 slots per universe, at **30 updates/s** to
-`127.0.0.1:6454`. It sends the same slots and sequence number to
+The demo sends 512 slots per universe at **30 updates/s** to UDP port 6454
+(`127.0.0.1` by default). It sends the same slots and sequence number to
 universes 0 and 1 back-to-back. Every 20 seconds it repeats this cycle:
 
 | Time | Pattern | Channels |

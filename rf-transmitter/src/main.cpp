@@ -2,10 +2,10 @@
 #include <SPI.h>
 #include <RF24.h>
 #include <util/atomic.h>
-#include "../../rf-radio-settings.h"
 
 // Pro Micro: D9 CE, D10 CSN, D16 MOSI, D14 MISO, D15 SCK.
 constexpr uint8_t CE_PIN = 9;
+constexpr uint8_t RF_CHANNEL = 90; // 2490 MHz
 constexpr uint8_t PACKETS_PER_BURST = 20;
 constexpr uint8_t TX_FIFO_DEPTH = 3;
 RF24 radio(CE_PIN, 10);

@@ -103,8 +103,9 @@ pub struct NodeIdentity<'a> {
     pub short_name: &'a str,
     pub long_name: &'a str,
     pub node_report: &'a str,
-    /// Port-address of each active output, indexed by FT4232H channel.
+    /// Port-address of each active output in this binding.
     pub port_addresses: [Option<u16>; 4],
+    pub bind_index: u8,
 }
 
 /// Encodes an ArtPollReply into a caller-owned buffer.
@@ -164,7 +165,7 @@ pub fn build_poll_reply(out: &mut [u8; POLL_REPLY_LEN], id: &NodeIdentity<'_>) {
     out[200] = 0x00; // Style: StNode
     out[201..207].copy_from_slice(&id.mac);
     out[207..211].copy_from_slice(&id.ip.octets()); // BindIp
-    out[211] = 1; // BindIndex: first (and only) device
+    out[211] = id.bind_index; // BindIndex
     out[212] = 0x08; // Status2: supports 15 bit port-addresses
 }
 
@@ -311,6 +312,7 @@ mod tests {
 
     fn identity() -> NodeIdentity<'static> {
         NodeIdentity {
+            bind_index: 1,
             ip: Ipv4Addr::new(192, 168, 1, 50),
             mac: [1, 2, 3, 4, 5, 6],
             short_name: "artnet2dmx",

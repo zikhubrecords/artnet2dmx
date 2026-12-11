@@ -28,17 +28,15 @@ follow PlatformIO's reset instructions if needed. After uploading, follow the
 
 ## Radio and packet format
 
-Both radios are configured for channel 90 (2490 MHz), 2 Mbps, 16-bit
-hardware CRC, fixed 32-byte payloads, and no acknowledgements. **2490 MHz is
+The Pro Micro transmitter, receiver, and Raspberry Pi transmitter all use
+channel 90 (2490 MHz), 2 Mbps, 16-bit hardware CRC, fixed 32-byte payloads,
+and no acknowledgements. **2490 MHz is
 outside the usual 2400–2483.5 MHz licence-exempt band.** Use this setting
-only where authorised, or select a permitted channel in
-`rf-radio-settings.h` and rebuild both ends. The transmitter uses
+only where authorised, or [change `RF_CHANNEL` in the source files](../README.md#raspberry-pi-rf-output)
+and rebuild. The transmitter uses
 `RF24_PA_MAX`; the external amplifier and antenna determine how that
 setting translates to radiated power.
 
-For an in-band bench comparison, build both ends with
-`PLATFORMIO_BUILD_FLAGS=-DRF_CHANNEL_OVERRIDE=82` (2482 MHz). Without
-the override, builds use the saved channel.
 The five address bytes as passed to RF24 `openWritingPipe` are:
 
 ```

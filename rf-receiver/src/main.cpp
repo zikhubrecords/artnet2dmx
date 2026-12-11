@@ -4,9 +4,9 @@
 #include <RF24.h>
 #include <util/atomic.h>
 #include <util/crc16.h>
-#include "../../rf-radio-settings.h"
 
 namespace {
+constexpr uint8_t RF_CHANNEL = 90; // 2490 MHz
 constexpr uint8_t DATA_PACKETS = 18;
 constexpr uint8_t SYMBOL_BYTES = 29;
 constexpr uint16_t DMX_SLOTS = 512;

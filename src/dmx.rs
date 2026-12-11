@@ -33,7 +33,10 @@ pub struct WriteErrorGuard {
 
 impl WriteErrorGuard {
     pub fn new(limit: u32) -> Self {
-        Self { consecutive: 0, limit }
+        Self {
+            consecutive: 0,
+            limit,
+        }
     }
 
     /// Records one frame; returns true once `limit` frames in a row have failed.
@@ -258,7 +261,7 @@ fn sleep_at_least(duration: Duration, fine_sleep: bool) {
     }
 }
 
-/// One mapped output: an Art-Net port-address, an FT4232H channel and the
+/// One mapped output: an Art-Net port-address, a backend output channel and the
 /// frame the transmit thread reads from.
 pub struct Output {
     pub universe: u16,
@@ -283,12 +286,12 @@ impl OutputTable {
         )
     }
 
-    /// Resolves an incoming port-address.
+    /// Resolves all outputs listening to an incoming port-address.
     ///
     /// There are at most four outputs, so a linear scan beats any map and keeps
     /// the receive path free of allocation and hashing.
-    pub fn find(&self, port_address: u16) -> Option<&Output> {
-        self.0.iter().find(|o| o.universe == port_address)
+    pub fn matching(&self, port_address: u16) -> impl Iterator<Item = &Output> {
+        self.0.iter().filter(move |o| o.universe == port_address)
     }
 
     pub fn channels(&self) -> Vec<u8> {
@@ -465,10 +468,13 @@ mod tests {
             },
         ]);
 
-        assert_eq!(table.find(0).map(|o| o.channel), Some(0));
-        assert_eq!(table.find(1).map(|o| o.channel), Some(1));
-        assert_eq!(table.find(300).map(|o| o.channel), Some(3));
-        assert!(table.find(2).is_none(), "unmapped universe is dropped");
+        assert_eq!(table.matching(0).next().map(|o| o.channel), Some(0));
+        assert_eq!(table.matching(1).next().map(|o| o.channel), Some(1));
+        assert_eq!(table.matching(300).next().map(|o| o.channel), Some(3));
+        assert!(
+            table.matching(2).next().is_none(),
+            "unmapped universe is dropped"
+        );
         assert_eq!(table.channels(), vec![0, 1, 3]);
     }
 }

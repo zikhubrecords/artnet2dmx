@@ -34,6 +34,10 @@ pub enum Error {
     #[error("DMX backend error: {0}")]
     Backend(String),
 
+    #[cfg(all(feature = "rf", target_os = "linux"))]
+    #[error("RF backend error: {0}")]
+    Radio(String),
+
     #[error("{0}")]
     Other(String),
 }

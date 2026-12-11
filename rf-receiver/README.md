@@ -1,7 +1,8 @@
 # Pro Micro nRF24L01+ to DMX receiver
 
-The receiver listens to one of the four universes from the
-[USB RF transmitter](../rf-transmitter/README.md). It rebuilds 512-slot
+The receiver listens on RF channel 90 (2490 MHz) to one of the four universes
+from the [USB RF transmitter](../rf-transmitter/README.md) or
+[Raspberry Pi transmitter](../README.md#raspberry-pi-rf-output). It rebuilds 512-slot
 frames, including RFC 5510 repair for up to two missing packets, and
 outputs DMX at 30 Hz through the Pro Micro's hardware UART.
 

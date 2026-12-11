@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DESTINATION: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6454);
+const ARTNET_PORT: u16 = 6454;
 const UNIVERSES: [u8; 2] = [0, 1];
 const FPS: u64 = 30;
 const SCENE_FRAMES: u64 = 10 * FPS;
@@ -54,9 +54,30 @@ fn art_dmx(frame: u64, sequence: u8) -> [u8; ARTDMX_HEADER + DMX_SLOTS] {
 }
 
 fn main() -> io::Result<()> {
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let mut args = std::env::args().skip(1);
+    let destination_ip = match args.next().as_deref() {
+        None => Ipv4Addr::LOCALHOST,
+        Some("-h" | "--help") => {
+            println!("Usage: demo-rf [destination-ipv4]\nDefault destination: 127.0.0.1");
+            return Ok(());
+        }
+        Some(ip) => ip.parse::<Ipv4Addr>().map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid destination IPv4 address {ip}: {error}"),
+            )
+        })?,
+    };
+    if args.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected one destination IPv4 address",
+        ));
+    }
+    let destination = SocketAddrV4::new(destination_ip, ARTNET_PORT);
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     eprintln!(
-        "Sending ArtDmx to {DESTINATION}, universes {} and {} at {FPS} Hz. \
+        "Sending ArtDmx to {destination}, universes {} and {} at {FPS} Hz. \
          10 s hue wheel / 10 s white strobe at {STROBE_BPM} BPM. Ctrl+C to stop.",
         UNIVERSES[0], UNIVERSES[1]
     );
@@ -70,7 +91,7 @@ fn main() -> io::Result<()> {
         let mut packet = art_dmx(frame, sequence);
         for universe in UNIVERSES {
             packet[SUB_UNI] = universe;
-            socket.send_to(&packet, DESTINATION)?;
+            socket.send_to(&packet, destination)?;
         }
         sequence = if sequence == u8::MAX { 1 } else { sequence + 1 };
 

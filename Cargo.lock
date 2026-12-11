@@ -63,13 +63,15 @@ dependencies = [
 
 [[package]]
 name = "artnet2dmx"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "clap",
  "env_logger",
  "if-addrs",
  "libftd2xx",
  "log",
+ "rf-protocol",
+ "rppal",
  "serde",
  "serde_yaml",
  "signal-hook",
@@ -408,6 +410,19 @@ name = "regex-syntax"
 version = "0.8.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+
+[[package]]
+name = "rf-protocol"
+version = "0.1.0"
+
+[[package]]
+name = "rppal"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1ce3b019009cff02cb6b0e96e7cc2e5c5b90187dc1a490f8ef1521d0596b026"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "ryu"

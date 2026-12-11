@@ -1,9 +1,9 @@
 [package]
 name = "artnet2dmx"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.74"
-description = "Art-Net to DMX512 bridge for FTDI FT4232H interfaces"
+description = "Art-Net bridge for FTDI DMX512 and Raspberry Pi nRF24L01+ outputs"
 license = "MIT"
 repository = "https://github.com/zikhubrecords/artnet2dmx"
 
@@ -21,10 +21,15 @@ thiserror = "2.0"
 # Optional: the FT4232H backend. Disabled with --no-default-features so that the
 # protocol, config and output logic can be built and tested on any host.
 libftd2xx = { version = "0.33", features = ["static"], optional = true }
+rf-protocol = { path = "rf-protocol", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rppal = { version = "0.22", optional = true }
 
 [features]
 default = ["ftdi"]
 ftdi = ["dep:libftd2xx"]
+rf = ["dep:rppal", "dep:rf-protocol"]
 
 [profile.release]
 lto = "fat"

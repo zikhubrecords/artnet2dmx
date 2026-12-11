@@ -1,5 +1,5 @@
 # artnet2dmx example configuration.
-# Every field except `mappings` is optional.
+# Configure wired `mappings`, enabled `rf.mappings`, or both.
 
 # Interface name or IPv4 address for the Art-Net socket.
 # Omit this unless you need to pin the socket to one interface: the default,
@@ -41,3 +41,15 @@ mappings:
     output_channel: 0
   - universe: 1
     output_channel: 1
+
+# Optional direct nRF24L01+ output on Raspberry Pi (build with --features rf).
+# Leave top-level mappings out entirely for RF-only operation.
+# output_channel is the receiver's selection (0–3), not the RF frequency.
+# rf:
+#   enabled: true
+#   timeout_ms: 2500  # Stop repeating an output after this long without ArtDmx.
+#   mappings:
+#     - universe: 0
+#       output_channel: 0
+#     - universe: 1
+#       output_channel: 1

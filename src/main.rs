@@ -1,4 +1,4 @@
-//! Art-Net to DMX512 bridge for FT4232H interfaces.
+//! Art-Net bridge for FT4232H DMX512 and Raspberry Pi nRF24L01+ outputs.
 
 mod artnet;
 mod config;
@@ -6,9 +6,12 @@ mod dmx;
 mod error;
 #[cfg(feature = "ftdi")]
 mod ftdi;
+#[cfg(all(feature = "rf", target_os = "linux"))]
+mod rf;
 mod stats;
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,7 +36,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 #[command(
     name = "artnet2dmx",
     version,
-    about = "Art-Net to DMX512 bridge for FTDI FT4232H interfaces"
+    about = "Art-Net bridge for FTDI DMX512 and Raspberry Pi nRF24L01+ outputs"
 )]
 struct Cli {
     /// FT4232H to drive: serial number or zero-based index. Defaults to the first one found.
@@ -110,6 +113,12 @@ fn run(cli: Cli) -> Result<()> {
             config
         }
     };
+    #[cfg(not(all(feature = "rf", target_os = "linux")))]
+    if config.rf.enabled {
+        return Err(Error::Config(
+            "`rf.enabled` requires a Raspberry Pi Linux build with Cargo feature `rf`".into(),
+        ));
+    }
 
     // The CLI wins over the config file for every address setting.
     let bind_ip = resolve_bind(cli.bind.as_deref().or(config.bind.as_deref()));
@@ -144,23 +153,37 @@ fn run(cli: Cli) -> Result<()> {
     // One shared state per mapped output, in config order.
     let outputs = Arc::new(OutputTable::from_mappings(&config.mappings));
 
-    let backends = open_backends(cli.output.as_deref(), &outputs)?;
+    let rf_outputs = Arc::new(OutputTable::from_mappings(if config.rf.enabled {
+        &config.rf.mappings
+    } else {
+        &[]
+    }));
+
+    let backends = if outputs.len() == 0 {
+        Vec::new()
+    } else {
+        open_backends(cli.output.as_deref(), &outputs)?
+    };
+    #[cfg(all(feature = "rf", target_os = "linux"))]
+    let radio = config.rf.enabled.then(rf::Radio::open).transpose()?;
 
     let frame_time = Duration::from_micros(1_000_000 / config.refresh_hz as u64);
     let timeout = match config.frame_timeout_ms {
         0 => None,
         ms => Some(Duration::from_millis(ms)),
     };
-    log::info!(
-        "{} output(s) at {} Hz ({:.1} ms/frame), timeout {}",
-        outputs.len(),
-        config.refresh_hz,
-        frame_time.as_secs_f64() * 1000.0,
-        match timeout {
-            None => "disabled".to_string(),
-            Some(t) => format!("{} ms ({:?})", t.as_millis(), config.timeout_behavior),
-        }
-    );
+    if !backends.is_empty() {
+        log::info!(
+            "{} output(s) at {} Hz ({:.1} ms/frame), timeout {}",
+            outputs.len(),
+            config.refresh_hz,
+            frame_time.as_secs_f64() * 1000.0,
+            match timeout {
+                None => "disabled".to_string(),
+                Some(t) => format!("{} ms ({:?})", t.as_millis(), config.timeout_behavior),
+            }
+        );
+    }
 
     let mut workers = Vec::new();
 
@@ -186,9 +209,39 @@ fn run(cli: Cli) -> Result<()> {
         );
     }
 
-    let poll_reply = build_poll_reply(advertise_ip, &outputs);
+    #[cfg(all(feature = "rf", target_os = "linux"))]
+    if let Some(radio) = radio {
+        let rf_outputs = Arc::clone(&rf_outputs);
+        let stats = Arc::clone(&stats);
+        let running = Arc::clone(&running);
+        let failed = Arc::clone(&failed);
+        let timeout_ms = config.rf.timeout_ms;
+        log::info!(
+            "{} RF output(s) at 30 Hz, timeout {timeout_ms} ms",
+            rf_outputs.len()
+        );
+        workers.push(
+            thread::Builder::new()
+                .name("rf-tx".into())
+                .spawn(move || {
+                    rf::run(
+                        radio,
+                        &rf_outputs,
+                        timeout_ms,
+                        &stats,
+                        &running,
+                        &failed,
+                        epoch,
+                    )
+                })
+                .map_err(|e| Error::Other(format!("cannot spawn RF thread: {e}")))?,
+        );
+    }
+
+    let poll_replies = build_poll_replies(advertise_ip, &outputs, &rf_outputs);
     {
         let outputs = Arc::clone(&outputs);
+        let rf_outputs = Arc::clone(&rf_outputs);
         let stats = Arc::clone(&stats);
         let running = Arc::clone(&running);
         workers.push(
@@ -197,11 +250,11 @@ fn run(cli: Cli) -> Result<()> {
                 .spawn(move || {
                     run_receiver(
                         socket,
-                        outputs,
-                        poll_reply,
-                        reply_destination,
-                        stats,
-                        running,
+                        [&outputs, &rf_outputs],
+                        &poll_replies,
+                        SocketAddrV4::new(reply_destination, artnet::ARTNET_PORT),
+                        &stats,
+                        &running,
                         epoch,
                     )
                 })
@@ -211,12 +264,13 @@ fn run(cli: Cli) -> Result<()> {
 
     {
         let active = outputs.channels();
+        let rf_active = rf_outputs.channels();
         let stats = Arc::clone(&stats);
         let running = Arc::clone(&running);
         workers.push(
             thread::Builder::new()
                 .name("stats".into())
-                .spawn(move || run_stats(active, stats_interval, stats, running))
+                .spawn(move || run_stats(active, rf_active, stats_interval, stats, running))
                 .map_err(|e| Error::Other(format!("cannot spawn stats thread: {}", e)))?,
         );
     }
@@ -242,8 +296,8 @@ fn run(cli: Cli) -> Result<()> {
     }
     // A non-zero exit is what makes systemd (Restart=on-failure) start us again.
     if failed.load(Ordering::Relaxed) {
-        return Err(Error::Backend(
-            "DMX device lost, exiting for the service manager to restart".into(),
+        return Err(Error::Other(
+            "output device lost, exiting for the service manager to restart".into(),
         ));
     }
     log::info!("stopped");
@@ -266,18 +320,17 @@ fn wait_for_signal(running: &Arc<AtomicBool>) -> Result<()> {
 /// Receives Art-Net packets and pushes them onto the mapped outputs.
 ///
 /// Nothing in this loop allocates: the datagram is parsed in place out of a
-/// reusable buffer and copied straight into the target output's frame.
+/// reusable buffer and copied straight into the mapped output frames.
 fn run_receiver(
     socket: UdpSocket,
-    outputs: Arc<OutputTable>,
-    poll_reply: [u8; POLL_REPLY_LEN],
-    reply_destination: Ipv4Addr,
-    stats: Arc<Stats>,
-    running: Arc<AtomicBool>,
+    outputs: [&OutputTable; 2],
+    poll_replies: &[[u8; POLL_REPLY_LEN]],
+    broadcast: SocketAddrV4,
+    stats: &Stats,
+    running: &AtomicBool,
     epoch: Instant,
 ) {
     let mut buf = [0u8; artnet::MAX_PACKET_LEN];
-    let broadcast = SocketAddr::from(SocketAddrV4::new(reply_destination, artnet::ARTNET_PORT));
 
     while running.load(Ordering::Relaxed) {
         let len = match socket.recv_from(&mut buf) {
@@ -303,19 +356,22 @@ fn run_receiver(
                 data,
             }) => {
                 stats.note_dmx();
-                if let Some(output) = outputs.find(port_address) {
-                    if output.state.note_sequence(sequence) {
-                        stats.note_out_of_order();
-                    }
-                    output
-                        .state
-                        .update(data, epoch.elapsed().as_micros() as u64);
+                if route_frame(
+                    outputs,
+                    port_address,
+                    sequence,
+                    data,
+                    epoch.elapsed().as_micros() as u64,
+                ) {
+                    stats.note_out_of_order();
                 }
             }
             Some(Packet::Poll) => {
                 stats.note_poll();
-                if let Err(e) = socket.send_to(&poll_reply, broadcast) {
-                    log::warn!("cannot send ArtPollReply: {}", e);
+                for reply in poll_replies {
+                    if let Err(e) = socket.send_to(reply, broadcast) {
+                        log::warn!("cannot send ArtPollReply: {}", e);
+                    }
                 }
             }
             Some(Packet::Ignored) => stats.note_ignored(),
@@ -324,27 +380,87 @@ fn run_receiver(
     }
 }
 
-fn run_stats(active: Vec<u8>, interval: Duration, stats: Arc<Stats>, running: Arc<AtomicBool>) {
+fn route_frame(
+    outputs: [&OutputTable; 2],
+    universe: u16,
+    sequence: u8,
+    data: &[u8],
+    now_us: u64,
+) -> bool {
+    let mut out_of_order = false;
+    for output in outputs
+        .into_iter()
+        .flat_map(|table| table.matching(universe))
+    {
+        out_of_order |= output.state.note_sequence(sequence);
+        output.state.update(data, now_us);
+    }
+    out_of_order
+}
+
+fn run_stats(
+    active: Vec<u8>,
+    rf_active: Vec<u8>,
+    interval: Duration,
+    stats: Arc<Stats>,
+    running: Arc<AtomicBool>,
+) {
     let mut next = Instant::now() + interval;
     while running.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));
         if Instant::now() >= next {
-            stats.report(&active);
+            stats.report(&active, &rf_active);
             next += interval;
         }
     }
 }
 
-fn build_poll_reply(local_ip: Ipv4Addr, outputs: &OutputTable) -> [u8; POLL_REPLY_LEN] {
-    let mut port_addresses = [None; MAX_OUTPUTS];
-    for output in outputs.iter() {
-        if let Some(slot) = port_addresses.get_mut(output.channel as usize) {
-            *slot = Some(output.universe);
+fn build_poll_replies(
+    local_ip: Ipv4Addr,
+    outputs: &OutputTable,
+    rf_outputs: &OutputTable,
+) -> Vec<[u8; POLL_REPLY_LEN]> {
+    let mut replies = Vec::new();
+    if outputs.len() != 0 {
+        let mut port_addresses = [None; MAX_OUTPUTS];
+        for output in outputs.iter() {
+            port_addresses[usize::from(output.channel)] = Some(output.universe);
         }
+        replies.push(build_poll_reply(local_ip, SHORT_NAME, 1, port_addresses));
     }
 
-    let long_name = format!("{} {}", SHORT_NAME, env!("CARGO_PKG_VERSION"));
-    let node_report = format!("#0001 [0000] {} ready", SHORT_NAME);
+    // NetSwitch and SubSwitch are shared by all ports in one reply. Advertise
+    // each RF net/sub-net as a separate binding, including RF-only nodes.
+    let mut groups = BTreeMap::<u16, Vec<u16>>::new();
+    for output in rf_outputs.iter() {
+        let ports = groups.entry(output.universe >> 4).or_default();
+        if !ports.contains(&output.universe) {
+            ports.push(output.universe);
+        }
+    }
+    for ports in groups.into_values() {
+        let mut port_addresses = [None; MAX_OUTPUTS];
+        for (port, universe) in port_addresses.iter_mut().zip(ports) {
+            *port = Some(universe);
+        }
+        replies.push(build_poll_reply(
+            local_ip,
+            "artnet2dmx RF",
+            replies.len() as u8 + 1,
+            port_addresses,
+        ));
+    }
+    replies
+}
+
+fn build_poll_reply(
+    local_ip: Ipv4Addr,
+    short_name: &str,
+    bind_index: u8,
+    port_addresses: [Option<u16>; MAX_OUTPUTS],
+) -> [u8; POLL_REPLY_LEN] {
+    let long_name = format!("{} {}", short_name, env!("CARGO_PKG_VERSION"));
+    let node_report = format!("#0001 [0000] {} ready", short_name);
 
     let mut reply = [0u8; POLL_REPLY_LEN];
     artnet::build_poll_reply(
@@ -354,10 +470,11 @@ fn build_poll_reply(local_ip: Ipv4Addr, outputs: &OutputTable) -> [u8; POLL_REPL
             // The MAC is advertised as zero: reading it needs a platform
             // specific lookup that no controller depends on.
             mac: [0; 6],
-            short_name: SHORT_NAME,
+            short_name,
             long_name: &long_name,
             node_report: &node_report,
             port_addresses,
+            bind_index,
         },
     );
     reply
@@ -499,6 +616,93 @@ fn open_backends(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Mapping;
+    use crate::dmx::FRAME_LEN;
+
+    #[test]
+    fn artdmx_routes_to_wired_and_all_matching_rf_outputs() {
+        let wired = OutputTable::from_mappings(&[Mapping {
+            universe: 300,
+            output_channel: 0,
+        }]);
+        let rf = OutputTable::from_mappings(&[
+            Mapping {
+                universe: 300,
+                output_channel: 1,
+            },
+            Mapping {
+                universe: 300,
+                output_channel: 3,
+            },
+            Mapping {
+                universe: 301,
+                output_channel: 0,
+            },
+        ]);
+        assert!(!route_frame([&wired, &rf], 300, 11, &[255; 512], 1));
+        assert!(route_frame([&wired, &rf], 300, 10, &[12, 34], 2));
+        for output in wired.matching(300).chain(rf.matching(300)) {
+            let mut frame = [0; FRAME_LEN];
+            output.state.snapshot(&mut frame);
+            assert_eq!(frame[..3], [0, 12, 34]);
+            assert!(frame[3..].iter().all(|&slot| slot == 0));
+            assert_eq!(output.state.last_update_us(), 2);
+        }
+        assert!(!rf.matching(301).next().unwrap().state.has_received());
+    }
+
+    #[test]
+    fn rf_discovery_uses_the_mapped_artnet_addresses_and_distinct_bind_indices() {
+        let wired = OutputTable::from_mappings(&[Mapping {
+            universe: 2,
+            output_channel: 0,
+        }]);
+        let rf = OutputTable::from_mappings(&[
+            Mapping {
+                universe: 0x123,
+                output_channel: 3,
+            },
+            Mapping {
+                universe: 0x125,
+                output_channel: 1,
+            },
+            Mapping {
+                universe: 0x200,
+                output_channel: 0,
+            },
+            Mapping {
+                universe: 0x123,
+                output_channel: 2,
+            },
+        ]);
+        let ip = Ipv4Addr::LOCALHOST;
+        let replies = build_poll_replies(ip, &wired, &rf);
+        assert_eq!(replies.len(), 3);
+        assert_eq!((replies[0][211], replies[0][190]), (1, 2));
+        assert_eq!(
+            (
+                replies[1][211],
+                replies[1][18],
+                replies[1][19],
+                replies[1][173]
+            ),
+            (2, 1, 2, 2)
+        );
+        assert_eq!(&replies[1][190..192], &[3, 5]);
+        assert_eq!(
+            (
+                replies[2][211],
+                replies[2][18],
+                replies[2][19],
+                replies[2][190]
+            ),
+            (3, 2, 0, 0)
+        );
+
+        let rf_only = build_poll_replies(ip, &OutputTable::from_mappings(&[]), &rf);
+        assert_eq!(rf_only.len(), 2);
+        assert_eq!(rf_only[0][211], 1);
+    }
 
     /// Controllers must receive ArtPollReply on the network's own broadcast
     /// address: 255.255.255.255 is not forwarded and is widely filtered.

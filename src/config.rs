@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 
 /// Number of UART ports exposed by an FT4232H.
 pub const MAX_OUTPUTS: usize = 4;
+pub const MAX_RF_OUTPUTS: usize = 4;
 
 /// Art-Net port-addresses are 15 bit (net:7 / sub-net:4 / universe:4).
 pub const MAX_PORT_ADDRESS: u16 = 0x7FFF;
@@ -43,6 +44,24 @@ pub struct Mapping {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RfConfig {
+    pub enabled: bool,
+    pub mappings: Vec<Mapping>,
+    pub timeout_ms: u64,
+}
+
+impl Default for RfConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mappings: Vec::new(),
+            timeout_ms: 2500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -61,7 +80,10 @@ pub struct Config {
     pub mask: Ipv4Addr,
     #[serde(default = "default_stats_interval")]
     pub stats_interval_sec: u64,
+    #[serde(default)]
     pub mappings: Vec<Mapping>,
+    #[serde(default)]
+    pub rf: RfConfig,
 }
 
 fn default_refresh_hz() -> u32 {
@@ -91,6 +113,7 @@ impl Default for Config {
                 universe: 0,
                 output_channel: 0,
             }],
+            rf: RfConfig::default(),
         }
     }
 }
@@ -110,7 +133,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.mappings.is_empty() {
+        if self.mappings.is_empty() && !self.rf.enabled {
             return Err(Error::Config("`mappings` must not be empty".into()));
         }
         if self.refresh_hz == 0 {
@@ -122,38 +145,18 @@ impl Config {
             ));
         }
         validate_host_mask(self.mask)?;
-
-        let mut universes = HashSet::new();
-        let mut channels = HashSet::new();
-        for mapping in &self.mappings {
-            if mapping.output_channel as usize >= MAX_OUTPUTS {
-                return Err(Error::Config(format!(
-                    "`output_channel` {} is out of range (expected 0..={})",
-                    mapping.output_channel,
-                    MAX_OUTPUTS - 1
-                )));
-            }
-            if mapping.universe > MAX_PORT_ADDRESS {
-                return Err(Error::Config(format!(
-                    "`universe` {} is out of range (expected 0..={})",
-                    mapping.universe, MAX_PORT_ADDRESS
-                )));
-            }
-            if !universes.insert(mapping.universe) {
-                return Err(Error::Config(format!(
-                    "universe {} is mapped more than once",
-                    mapping.universe
-                )));
-            }
-            if !channels.insert(mapping.output_channel) {
-                return Err(Error::Config(format!(
-                    "output channel {} is mapped more than once",
-                    mapping.output_channel
-                )));
-            }
+        if self.rf.enabled && self.rf.mappings.is_empty() {
+            return Err(Error::Config("`rf.mappings` must not be empty".into()));
         }
+        if self.rf.enabled && self.rf.timeout_ms == 0 {
+            return Err(Error::Config(
+                "`rf.timeout_ms` must be greater than 0".into(),
+            ));
+        }
+        validate_mappings(&self.mappings, "mappings", MAX_OUTPUTS, true)?;
+        validate_mappings(&self.rf.mappings, "rf.mappings", MAX_RF_OUTPUTS, false)?;
 
-        if self.refresh_hz > MAX_ACHIEVABLE_HZ {
+        if !self.mappings.is_empty() && self.refresh_hz > MAX_ACHIEVABLE_HZ {
             log::warn!(
                 "refresh_hz = {} exceeds the ~{} Hz ceiling of a full 512 slot DMX frame; \
                  the actual rate will be lower",
@@ -164,6 +167,44 @@ impl Config {
 
         Ok(())
     }
+}
+
+fn validate_mappings(
+    mappings: &[Mapping],
+    field: &str,
+    max_outputs: usize,
+    unique_universes: bool,
+) -> Result<()> {
+    let mut universes = HashSet::new();
+    let mut channels = HashSet::new();
+    for mapping in mappings {
+        if usize::from(mapping.output_channel) >= max_outputs {
+            return Err(Error::Config(format!(
+                "`{field}`: output_channel {} is out of range (expected 0..={})",
+                mapping.output_channel,
+                max_outputs - 1
+            )));
+        }
+        if mapping.universe > MAX_PORT_ADDRESS {
+            return Err(Error::Config(format!(
+                "`{field}`: universe {} is out of range (expected 0..={MAX_PORT_ADDRESS})",
+                mapping.universe
+            )));
+        }
+        if unique_universes && !universes.insert(mapping.universe) {
+            return Err(Error::Config(format!(
+                "`{field}`: universe {} is mapped more than once",
+                mapping.universe
+            )));
+        }
+        if !channels.insert(mapping.output_channel) {
+            return Err(Error::Config(format!(
+                "`{field}`: output channel {} is mapped more than once",
+                mapping.output_channel
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Rejects anything that is not a contiguous host mask.
@@ -242,6 +283,38 @@ mappings:
         assert_eq!(config.frame_timeout_ms, 2000);
         assert_eq!(config.timeout_behavior, TimeoutBehavior::Zero);
         assert_eq!(config.mappings.len(), 2);
+    }
+
+    #[test]
+    fn rf_only_accepts_four_outputs_and_can_repeat_a_universe() {
+        let config = parse(
+            r#"
+rf:
+  enabled: true
+  mappings:
+    - {universe: 20, output_channel: 0}
+    - {universe: 20, output_channel: 1}
+    - {universe: 256, output_channel: 2}
+    - {universe: 32767, output_channel: 3}
+"#,
+        )
+        .unwrap();
+        assert!(config.mappings.is_empty());
+        assert_eq!(config.rf.mappings.len(), MAX_RF_OUTPUTS);
+        assert_eq!(config.rf.timeout_ms, 2500);
+    }
+
+    #[test]
+    fn rf_rejects_empty_mappings_duplicate_channels_and_out_of_range_values() {
+        for yaml in [
+            "rf: {enabled: true}",
+            "rf: {enabled: true, mappings: [{universe: 0, output_channel: 4}]}",
+            "rf: {enabled: true, mappings: [{universe: 32768, output_channel: 0}]}",
+            "rf: {enabled: true, mappings: [{universe: 0, output_channel: 1}, {universe: 1, output_channel: 1}]}",
+            "rf: {enabled: true, timeout_ms: 0, mappings: [{universe: 0, output_channel: 0}]}",
+        ] {
+            assert!(parse(yaml).unwrap_err().to_string().contains("rf."));
+        }
     }
 
     /// Omitted fields must fall back to the documented defaults rather than
