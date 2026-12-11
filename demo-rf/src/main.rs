@@ -7,7 +7,7 @@ const ARTNET_PORT: u16 = 6454;
 const UNIVERSES: [u8; 2] = [0, 1];
 const FPS: u64 = 30;
 const SCENE_FRAMES: u64 = 10 * FPS;
-const STROBE_BPM: u64 = 240;
+const STROBE_BPM: u64 = 225;
 const STROBE_ON_MS: u64 = 100;
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 
@@ -54,27 +54,35 @@ fn art_dmx(frame: u64, sequence: u8) -> [u8; ARTDMX_HEADER + DMX_SLOTS] {
 }
 
 fn main() -> io::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let destination_ip = match args.next().as_deref() {
-        None => Ipv4Addr::LOCALHOST,
-        Some("-h" | "--help") => {
-            println!("Usage: demo-rf [destination-ipv4]\nDefault destination: 127.0.0.1");
-            return Ok(());
+    let mut destination_ip = None;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: demo-rf [--steady] [destination-ipv4]\n\
+                     Default destination: 127.0.0.1\n\
+                     --steady  Use {STROBE_BPM} BPM (eight frames per beat, the default)"
+                );
+                return Ok(());
+            }
+            "--steady" => {} // Accept existing commands that select the steady mode.
+            ip if destination_ip.is_none() => {
+                destination_ip = Some(ip.parse::<Ipv4Addr>().map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid destination IPv4 address {ip}: {error}"),
+                    )
+                })?);
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected one destination IPv4 address",
+                ));
+            }
         }
-        Some(ip) => ip.parse::<Ipv4Addr>().map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid destination IPv4 address {ip}: {error}"),
-            )
-        })?,
-    };
-    if args.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected one destination IPv4 address",
-        ));
     }
-    let destination = SocketAddrV4::new(destination_ip, ARTNET_PORT);
+    let destination = SocketAddrV4::new(destination_ip.unwrap_or(Ipv4Addr::LOCALHOST), ARTNET_PORT);
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     eprintln!(
         "Sending ArtDmx to {destination}, universes {} and {} at {FPS} Hz. \
@@ -131,22 +139,13 @@ mod tests {
     }
 
     #[test]
-    fn strobe_flashes_only_white_for_three_frames_per_beat() {
-        let mut rising_edges = 0;
-        let mut white_frames = 0;
-        let mut was_on = false;
-        for frame in SCENE_FRAMES..2 * SCENE_FRAMES {
-            let packet = art_dmx(frame, 1);
+    fn strobe_flashes_only_white_for_three_frames_every_eight_frames() {
+        for offset in 0..SCENE_FRAMES {
+            let packet = art_dmx(SCENE_FRAMES + offset, 1);
             let slots = &packet[ARTDMX_HEADER..];
             assert_eq!(slots[..4], [255, 0, 0, 0]);
+            assert_eq!(slots[4], if offset % 8 < 3 { 255 } else { 0 });
             assert_eq!(slots[5..], [0; DMX_SLOTS - 5]);
-            let on = slots[4] == 255;
-            assert!(on || slots[4] == 0);
-            white_frames += usize::from(on);
-            rising_edges += usize::from(on && !was_on);
-            was_on = on;
         }
-        assert_eq!(rising_edges, 40);
-        assert_eq!(white_frames, rising_edges * 3);
     }
 }
