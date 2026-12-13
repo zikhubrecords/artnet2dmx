@@ -41,9 +41,10 @@ The RF receiver continues to send its last complete DMX frame.
 
 5. Press **Ctrl+C** to stop the demo.
 
-The demo sends universes 0 and 1 to the Pi. The Pi forwards them to wired ports A and B and to RF outputs 0 and 1.
+By default, the demo sends universes 0 and 1 to the Pi. The Pi forwards them to wired ports A and B and to RF outputs 0 and 1.
 The demo alternates 10 seconds of RGB color changes with 10 seconds of white pulses at 225 BPM.
-The demo does not send a blackout when it stops. See the [demo instructions](demo-rf/README.md) for range and timing tests.
+The default loop does not send a blackout when it stops. See the [demo instructions](demo-rf/README.md) for range and timing tests.
+Use [`--chase`](demo-rf/README.md#lilypad-chase) to test a LilyPad ring on universe 3 instead.
 
 ## Check the service
 
@@ -113,11 +114,14 @@ It uses the same packet format and addresses as the [Pro Micro transmitter](rf-t
 With one or two RF mappings, the Pi sends the 18 data packets twice before the two repair packets.
 With three or four RF mappings, the Pi sends the data packets once before the two repair packets.
 
-To change the frequency channel, edit `RF_CHANNEL` in all three source files:
+The [rf-Lily wearable fixture](rf-Lily/README.md) receives universe 3 and controls a 16-pixel RGB ring.
+
+To change the frequency channel, edit `RF_CHANNEL` in the applicable source files:
 
 - [`src/rf.rs`](src/rf.rs)
 - [`rf-transmitter/src/main.cpp`](rf-transmitter/src/main.cpp)
 - [`rf-receiver/src/main.cpp`](rf-receiver/src/main.cpp)
+- [`rf-Lily/src/main.cpp`](rf-Lily/src/main.cpp)
 
 Rebuild the programs that use the new channel. Set each transmitter and receiver on the same link to the same channel.
 

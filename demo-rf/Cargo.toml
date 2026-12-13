@@ -3,3 +3,6 @@ name = "demo-rf"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"

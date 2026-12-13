@@ -16,6 +16,25 @@ cargo run --release --manifest-path demo-rf/Cargo.toml -- 192.168.1.79
 
 Replace the example address with the Pi's current address.
 
+## LilyPad chase
+
+Use `--chase` for the [16-pixel LilyPad ring](../rf-Lily/README.md).
+Start the bridge and disable other outputs on universe 3. Run:
+
+```sh
+cargo run --release --manifest-path demo-rf/Cargo.toml -- --chase
+```
+
+To send to a Pi, append its IPv4 address and configure RF output 3 for
+Art-Net port-address 3. The chase sends only universe 3, channels 1–64.
+Each pixel lights for five frames at 30 Hz with dimmer 128. After one
+red, one green, and one blue lap (eight seconds total), all 16 pixels
+flash white together at 225 BPM for ten seconds. Each flash sets all
+64 channels to 255 for 100 ms. The cycle repeats until you press Ctrl+C.
+On macOS and Linux, Ctrl+C sends three blackout frames before exit.
+
+## Default hue and strobe loop
+
 The 225 BPM strobe uses three white frames and five dark frames per beat at
 30 Hz. To remove Wi-Fi from the timing test, run the demo on the Pi:
 
